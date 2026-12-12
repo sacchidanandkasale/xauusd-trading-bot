@@ -11,6 +11,7 @@ GRANULARITY = "M5"
 CSV_FILE = "xauusd_24h_5m.csv"
 
 OANDA_API_KEY = os.environ["OANDA_API_KEY"]
+OANDA_ACCOUNT_ID = os.environ.get("OANDA_ACCOUNT_ID", "").strip()
 
 raw_base = os.environ.get("OANDA_BASE_URL", "").strip()
 OANDA_BASE_URL = (
@@ -85,6 +86,34 @@ def fetch_and_update_csv() -> pd.DataFrame:
     return df
 
 
+def fetch_live_spread() -> float | None:
+    """Returns current XAU_USD ask - bid spread from OANDA pricing, or None."""
+    if not OANDA_ACCOUNT_ID:
+        return None
+
+    url = f"{OANDA_BASE_URL}/v3/accounts/{OANDA_ACCOUNT_ID}/pricing"
+    headers = {"Authorization": f"Bearer {OANDA_API_KEY}"}
+    params = {"instruments": INSTRUMENT}
+
+    try:
+        resp = requests.get(url, headers=headers, params=params, timeout=15)
+        resp.raise_for_status()
+        prices = resp.json().get("prices", [])
+        if not prices:
+            return None
+        top = prices[0]
+        bids = top.get("bids", [])
+        asks = top.get("asks", [])
+        if not bids or not asks:
+            return None
+        best_bid = float(bids[0]["price"])
+        best_ask = float(asks[0]["price"])
+        return round(best_ask - best_bid, 3)
+    except requests.RequestException as exc:
+        print(f"Live spread lookup skipped ({exc})")
+        return None
+
+
 def generate_5m_chart(df: pd.DataFrame, last_n: int = 20) -> io.BytesIO:
     """Computes EMAs on full data and renders the last N M5 candles into a PNG buffer."""
     work_df = df.copy()
@@ -151,9 +180,12 @@ def main():
     latest = df.iloc[-1]
 
     trend = "BULLISH" if latest["EMA9"] > latest["EMA21"] else "BEARISH"
+    spread = fetch_live_spread()
+    spread_line = f"\n• Spread: `${spread:.2f}`" if spread is not None else ""
+
     caption = (
         f"*XAU/USD 5m Update (OANDA)*\n"
-        f"• Price: `${latest['Close']:.2f}`\n"
+        f"• Price: `${latest['Close']:.2f}`{spread_line}\n"
         f"• 24h High / Low: `${df['High'].max():.2f}` / `${df['Low'].min():.2f}`\n"
         f"• Signal (EMA 9/21): *{trend}*"
     )
