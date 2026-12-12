@@ -1,0 +1,40 @@
+name: XAUUSD 5m Analysis Bot
+
+on:
+  schedule:
+    # Runs every 5 minutes (note: GitHub cron queues can delay runs by a few minutes)
+    - cron: "*/5 * * * *"
+  workflow_dispatch: # Allows manual one-click testing from the Actions tab
+
+permissions:
+  contents: write # Allows committing the updated 24h CSV back to the repo
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run Gold Analysis Bot
+        env:
+          OANDA_API_KEY: ${{ secrets.OANDA_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python gold_bot.py
+
+      - name: Commit updated 24h CSV
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add xauusd_24h_5m.csv
+          git diff --staged --quiet || git commit -m "Update 24h XAUUSD 5m CSV [skip ci]"
+          git push
