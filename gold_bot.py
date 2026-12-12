@@ -11,8 +11,13 @@ GRANULARITY = "M5"
 CSV_FILE = "xauusd_24h_5m.csv"
 
 OANDA_API_KEY = os.environ["OANDA_API_KEY"]
-# Use api-fxpractice.oanda.com for Demo, or api-fxtrade.oanda.com for Live
-OANDA_BASE_URL = os.environ.get("OANDA_BASE_URL", "https://api-fxpractice.oanda.com")
+
+raw_base = os.environ.get("OANDA_BASE_URL", "").strip()
+OANDA_BASE_URL = (
+    raw_base.rstrip("/")
+    if raw_base.startswith(("https://", "http://"))
+    else "https://api-fxpractice.oanda.com"
+)
 
 TELEGRAM_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
@@ -80,19 +85,28 @@ def fetch_and_update_csv() -> pd.DataFrame:
     return df
 
 
-def generate_5m_chart(df: pd.DataFrame) -> io.BytesIO:
-    """Renders the last 60 M5 candles (5 hours) into an in-memory PNG buffer."""
-    plot_df = df.tail(60).copy()
+def generate_5m_chart(df: pd.DataFrame, last_n: int = 20) -> io.BytesIO:
+    """Computes EMAs on full data and renders the last N M5 candles into a PNG buffer."""
+    work_df = df.copy()
+    work_df["EMA9"] = work_df["Close"].ewm(span=9, adjust=False).mean()
+    work_df["EMA21"] = work_df["Close"].ewm(span=21, adjust=False).mean()
+
+    plot_df = work_df.tail(last_n).copy()
     plot_df.index = plot_df.index.tz_convert("Asia/Kolkata")  # IST axis labels
+
+    addplots = [
+        mpf.make_addplot(plot_df["EMA9"], color="cyan", width=1.2),
+        mpf.make_addplot(plot_df["EMA21"], color="orange", width=1.2),
+    ]
 
     buf = io.BytesIO()
     mpf.plot(
         plot_df,
         type="candle",
         style="charles",
-        mav=(9, 21),
+        addplot=addplots,
         volume=False,
-        title="XAU/USD (OANDA) - 5m Chart (EMA 9 / 21)",
+        title=f"XAU/USD (OANDA) - 5m Chart (Last {len(plot_df)} Candles, EMA 9/21)",
         ylabel="Price (USD)",
         savefig=dict(fname=buf, dpi=150, bbox_inches="tight"),
     )
@@ -110,6 +124,7 @@ def send_telegram_alert(caption: str, image_buf: io.BytesIO) -> None:
         "parse_mode": "Markdown",
     }
     resp = requests.post(url, data=data, files=files, timeout=15)
+    print("Telegram status:", resp.status_code)
     resp.raise_for_status()
 
 
@@ -130,7 +145,7 @@ def main():
         print(f"Stale feed ({last_candle_age}). Likely market holiday or maintenance. Skipping.")
         return
 
-    # EMA 9 / 21 calculation
+    # EMA 9 / 21 calculation on full available history
     df["EMA9"] = df["Close"].ewm(span=9, adjust=False).mean()
     df["EMA21"] = df["Close"].ewm(span=21, adjust=False).mean()
     latest = df.iloc[-1]
@@ -143,7 +158,7 @@ def main():
         f"• Signal (EMA 9/21): *{trend}*"
     )
 
-    chart_buf = generate_5m_chart(df)
+    chart_buf = generate_5m_chart(df, last_n=20)
     send_telegram_alert(caption, chart_buf)
     print("Alert and XAU/USD 5m chart sent.")
 
