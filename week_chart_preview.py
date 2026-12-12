@@ -8,12 +8,12 @@ import requests
 
 def fetch_past_week_xauusd_5m() -> pd.DataFrame:
     api_key = os.environ["OANDA_API_KEY"]
-raw_base = os.environ.get("OANDA_BASE_URL", "").strip()
-base_url = (
-    raw_base.rstrip("/")
-    if raw_base.startswith(("https://", "http://"))
-    else "https://api-fxpractice.oanda.com"
-)
+    raw_base = os.environ.get("OANDA_BASE_URL", "").strip()
+    base_url = (
+        raw_base.rstrip("/")
+        if raw_base.startswith(("https://", "http://"))
+        else "https://api-fxpractice.oanda.com"
+    )
     url = f"{base_url}/v3/instruments/XAU_USD/candles"
 
     from_dt = (datetime.now(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
