@@ -1,14 +1,18 @@
 import io
 import os
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
 import mplfinance as mpf
 import pandas as pd
 import requests
+from google import genai
 
-# Configuration (loaded from GitHub Secrets)
+# Configuration (loaded from GitHub Secrets / Environment)
 INSTRUMENT = "XAU_USD"
 GRANULARITY = "M5"
 CSV_FILE = "xauusd_24h_5m.csv"
+IST = ZoneInfo("Asia/Kolkata")
 
 OANDA_API_KEY = os.environ["OANDA_API_KEY"]
 OANDA_ACCOUNT_ID = os.environ.get("OANDA_ACCOUNT_ID", "").strip()
@@ -22,16 +26,39 @@ OANDA_BASE_URL = (
 
 TELEGRAM_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
+
+DYNAMIC_5M_GOLD_PROMPT_TEMPLATE = """Analyze the newly closed 5m Gold (XAU/USD) candle on OANDA right now.
+Use only the provided 5m candle and indicator values: EMA(9), EMA(21), VWAP, RSI(14), and ATR(14).
+Do NOT hardcode fixed point targets—estimate dynamic point potential from ATR(14), nearby swings/EMAs/VWAP, and momentum.
+
+Candle & Indicator Snapshot (UTC+5:30 / IST):
+- Timestamp: {timestamp_ist}
+- OHLC: O {open_px:.3f}, H {high_px:.3f}, L {low_px:.3f}, C {close_px:.3f}
+- Quotes / Spread: SELL {sell_px_str} | BUY {buy_px_str} | Spread {spread_str}
+- EMA(9): {ema9:.4f} | EMA(21): {ema21:.4f} | VWAP: {vwap:.4f}
+- RSI(14): {rsi14:.4f} | ATR(14): {atr14:.4f}
+- Recent Swing High / Low (last 24 bars): {swing_high:.3f} / {swing_low:.3f}
+
+Give ONLY:
+1. Signal: BUY / SELL / NO_TRADE (signal alert only—no hold management or live order execution).
+2. Estimated Point Potential & Levels:
+   - Entry / Trigger Level (or "None" for NO_TRADE)
+   - Dynamic SL (~1x–1.5x ATR(14) or structural invalidation)
+   - Dynamic TP1 & TP2 with approximate points from entry based on ATR multiples and room before the next swing/EMA/VWAP level.
+3. 2-bullet reason: Price vs EMA(9)/EMA(21)/VWAP, plus RSI(14) and ATR(14) context.
+"""
 
 
 def is_weekend_closed(now_utc: datetime) -> bool:
     """Spot XAU/USD trades Sun 22:00/23:00 UTC to Fri 22:00 UTC (varies with US DST)."""
     wd = now_utc.weekday()  # Mon=0 ... Sun=6
-    if wd == 5:  # Saturday: closed all day
+    if wd == 5:
         return True
-    if wd == 4 and now_utc.hour >= 22:  # Friday after 22:00 UTC
+    if wd == 4 and now_utc.hour >= 22:
         return True
-    if wd == 6 and now_utc.hour < 22:  # Sunday before 22:00 UTC
+    if wd == 6 and now_utc.hour < 22:
         return True
     return False
 
@@ -42,8 +69,8 @@ def fetch_and_update_csv() -> pd.DataFrame:
     headers = {"Authorization": f"Bearer {OANDA_API_KEY}"}
     params = {
         "granularity": GRANULARITY,
-        "count": 300,  # ~25 hours of 5m candles
-        "price": "M",  # Midpoint candles (use "B" for Bid or "A" for Ask)
+        "count": 300,
+        "price": "M",
     }
 
     resp = requests.get(url, headers=headers, params=params, timeout=15)
@@ -53,7 +80,7 @@ def fetch_and_update_csv() -> pd.DataFrame:
     rows = []
     for c in candles:
         if not c.get("complete", False):
-            continue  # Skip the currently forming candle
+            continue
         mid = c["mid"]
         rows.append(
             {
@@ -79,15 +106,14 @@ def fetch_and_update_csv() -> pd.DataFrame:
     else:
         df = df_new
 
-    # Retain rolling 24-hour window (up to 288 M5 bars)
     cutoff = df.index.max() - pd.Timedelta(hours=24)
     df = df[df.index >= cutoff]
     df.to_csv(CSV_FILE)
     return df
 
 
-def fetch_live_spread() -> float | None:
-    """Returns current XAU_USD ask - bid spread from OANDA pricing, or None."""
+def fetch_live_quotes() -> dict[str, float] | None:
+    """Returns bid, ask, mid, and spread from OANDA pricing, or None."""
     if not OANDA_ACCOUNT_ID:
         return None
 
@@ -106,26 +132,105 @@ def fetch_live_spread() -> float | None:
         asks = top.get("asks", [])
         if not bids or not asks:
             return None
-        best_bid = float(bids[0]["price"])
-        best_ask = float(asks[0]["price"])
-        return round(best_ask - best_bid, 3)
+        bid = float(bids[0]["price"])
+        ask = float(asks[0]["price"])
+        return {
+            "bid": bid,
+            "ask": ask,
+            "mid": round((bid + ask) / 2.0, 3),
+            "spread": round(ask - bid, 3),
+        }
     except requests.RequestException as exc:
-        print(f"Live spread lookup skipped ({exc})")
+        print(f"Live quote lookup skipped ({exc})")
         return None
 
 
-def generate_5m_chart(df: pd.DataFrame, last_n: int = 20) -> io.BytesIO:
-    """Computes EMAs on full data and renders the last N M5 candles into a PNG buffer."""
-    work_df = df.copy()
-    work_df["EMA9"] = work_df["Close"].ewm(span=9, adjust=False).mean()
-    work_df["EMA21"] = work_df["Close"].ewm(span=21, adjust=False).mean()
+def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    """Computes EMA(9), EMA(21), session VWAP, RSI(14), and ATR(14)."""
+    out = df.copy()
+    out["EMA9"] = out["Close"].ewm(span=9, adjust=False).mean()
+    out["EMA21"] = out["Close"].ewm(span=21, adjust=False).mean()
 
-    plot_df = work_df.tail(last_n).copy()
-    plot_df.index = plot_df.index.tz_convert("Asia/Kolkata")  # IST axis labels
+    # Session VWAP anchored to the start of the latest UTC trading day in the window
+    latest_utc_day = out.index.max().normalize()
+    day_mask = out.index >= latest_utc_day
+    tp = (out["High"] + out["Low"] + out["Close"]) / 3.0
+    vol = out["Volume"].replace(0, 1)
+    out["VWAP"] = out["Close"]
+    out.loc[day_mask, "VWAP"] = (
+        (tp.loc[day_mask] * vol.loc[day_mask]).cumsum() / vol.loc[day_mask].cumsum()
+    )
+
+    # Wilder-style RSI(14)
+    delta = out["Close"].diff()
+    gain = delta.clip(lower=0.0)
+    loss = (-delta.clip(upper=0.0))
+    avg_gain = gain.ewm(alpha=1 / 14, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1 / 14, adjust=False).mean()
+    rs = avg_gain / avg_loss.replace(0.0, 1e-9)
+    out["RSI14"] = 100.0 - (100.0 / (1.0 + rs))
+
+    # Wilder-style ATR(14)
+    prev_close = out["Close"].shift(1)
+    tr = pd.concat(
+        [
+            out["High"] - out["Low"],
+            (out["High"] - prev_close).abs(),
+            (out["Low"] - prev_close).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    out["ATR14"] = tr.ewm(alpha=1 / 14, adjust=False).mean()
+
+    return out
+
+
+def build_snapshot(df: pd.DataFrame, quotes: dict[str, float] | None) -> dict:
+    latest = df.iloc[-1]
+    recent = df.tail(24)
+    ts_ist = df.index.max().tz_convert(IST).strftime("%Y-%m-%d %H:%M:%S IST")
+
+    return {
+        "timestamp_ist": ts_ist,
+        "open_px": float(latest["Open"]),
+        "high_px": float(latest["High"]),
+        "low_px": float(latest["Low"]),
+        "close_px": float(latest["Close"]),
+        "sell_px_str": f"{quotes['bid']:.3f}" if quotes else "N/A",
+        "buy_px_str": f"{quotes['ask']:.3f}" if quotes else "N/A",
+        "spread_str": f"{quotes['spread']:.3f}" if quotes else "N/A",
+        "ema9": float(latest["EMA9"]),
+        "ema21": float(latest["EMA21"]),
+        "vwap": float(latest["VWAP"]),
+        "rsi14": float(latest["RSI14"]),
+        "atr14": float(latest["ATR14"]),
+        "swing_high": float(recent["High"].max()),
+        "swing_low": float(recent["Low"].min()),
+    }
+
+
+def evaluate_signal_with_gemini(prompt: str) -> str:
+    """Calls Gemini to evaluate BUY / SELL / NO_TRADE and dynamic point potential."""
+    if not GEMINI_API_KEY:
+        return "Signal: NO_TRADE (GEMINI_API_KEY not configured)"
+
+    client = genai.Client(api_key=GEMINI_API_KEY)
+    response = client.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=prompt,
+    )
+    return (response.text or "").strip()
+
+
+def generate_5m_chart(df: pd.DataFrame, last_n: int = 60) -> io.BytesIO:
+    """Renders the last N M5 candles with EMA 9, EMA 21, and VWAP in IST."""
+    plot_df = df.tail(last_n).copy()
+    plot_df.index = plot_df.index.tz_convert(IST)
 
     addplots = [
         mpf.make_addplot(plot_df["EMA9"], color="cyan", width=1.2),
         mpf.make_addplot(plot_df["EMA21"], color="orange", width=1.2),
+        mpf.make_addplot(plot_df["VWAP"], color="purple", width=1.1, linestyle="--"),
     ]
 
     buf = io.BytesIO()
@@ -135,7 +240,7 @@ def generate_5m_chart(df: pd.DataFrame, last_n: int = 20) -> io.BytesIO:
         style="charles",
         addplot=addplots,
         volume=False,
-        title=f"XAU/USD (OANDA) - 5m Chart (Last {len(plot_df)} Candles, EMA 9/21)",
+        title=f"XAU/USD (OANDA) - 5m (Last {len(plot_df)} Bars, IST)",
         ylabel="Price (USD)",
         savefig=dict(fname=buf, dpi=150, bbox_inches="tight"),
     )
@@ -147,12 +252,13 @@ def send_telegram_alert(caption: str, image_buf: io.BytesIO) -> None:
     """Sends the 5m chart image and signal caption to Telegram."""
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto"
     files = {"photo": ("xauusd_5m.png", image_buf, "image/png")}
+    # Telegram photo captions cap at 1024 chars; fall back to plain text if exceeded
+    safe_caption = caption[:1024]
     data = {
         "chat_id": TELEGRAM_CHAT_ID,
-        "caption": caption,
-        "parse_mode": "Markdown",
+        "caption": safe_caption,
     }
-    resp = requests.post(url, data=data, files=files, timeout=15)
+    resp = requests.post(url, data=data, files=files, timeout=20)
     print("Telegram status:", resp.status_code)
     resp.raise_for_status()
 
@@ -164,33 +270,29 @@ def main():
         return
 
     df = fetch_and_update_csv()
-    if df.empty or len(df) < 21:
+    if df.empty or len(df) < 25:
         print("Insufficient candle data. Skipping.")
         return
 
-    # Holiday / stale data guard: skip if latest closed candle is older than 25 minutes
     last_candle_age = now_utc - df.index.max().to_pydatetime()
     if last_candle_age > pd.Timedelta(minutes=25):
         print(f"Stale feed ({last_candle_age}). Likely market holiday or maintenance. Skipping.")
         return
 
-    # EMA 9 / 21 calculation on full available history
-    df["EMA9"] = df["Close"].ewm(span=9, adjust=False).mean()
-    df["EMA21"] = df["Close"].ewm(span=21, adjust=False).mean()
-    latest = df.iloc[-1]
+    df = compute_indicators(df)
+    quotes = fetch_live_quotes()
+    snap = build_snapshot(df, quotes)
+    prompt = DYNAMIC_5M_GOLD_PROMPT_TEMPLATE.format(**snap)
+    llm_analysis = evaluate_signal_with_gemini(prompt)
 
-    trend = "BULLISH" if latest["EMA9"] > latest["EMA21"] else "BEARISH"
-    spread = fetch_live_spread()
-    spread_line = f"\n• Spread: `${spread:.2f}`" if spread is not None else ""
-
-    caption = (
-        f"*XAU/USD 5m Update (OANDA)*\n"
-        f"• Price: `${latest['Close']:.2f}`{spread_line}\n"
-        f"• 24h High / Low: `${df['High'].max():.2f}` / `${df['Low'].min():.2f}`\n"
-        f"• Signal (EMA 9/21): *{trend}*"
+    spread_part = f" | Spread: {snap['spread_str']}" if quotes else ""
+    header = (
+        f"XAU/USD 5m (OANDA) | {snap['timestamp_ist']}\n"
+        f"Close: {snap['close_px']:.3f}{spread_part} | ATR(14): {snap['atr14']:.2f} | RSI(14): {snap['rsi14']:.1f}\n\n"
     )
+    caption = header + llm_analysis
 
-    chart_buf = generate_5m_chart(df, last_n=20)
+    chart_buf = generate_5m_chart(df, last_n=60)
     send_telegram_alert(caption, chart_buf)
     print("Alert and XAU/USD 5m chart sent.")
 
