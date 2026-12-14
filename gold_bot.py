@@ -43,10 +43,14 @@ Candle & Indicator Snapshot (UTC+5:30 / IST):
 
 Give ONLY:
 1. Signal: BUY / SELL / NO_TRADE (signal alert only—no hold management or live order execution).
-2. Estimated Point Potential & Levels:
-   - Entry / Trigger Level (or "None" for NO_TRADE)
-   - Dynamic SL (~1x–1.5x ATR(14) or structural invalidation)
-   - Dynamic TP1 & TP2 with approximate points from entry based on ATR multiples and room before the next swing/EMA/VWAP level.
+2. Levels & Dynamic Point Potential:
+   - If BUY or SELL:
+     * Entry / Trigger Level: exact price or candle-close condition
+     * Dynamic SL: ~1x–1.5x ATR(14) or structural invalidation
+     * Dynamic TP1 & TP2: approximate points from entry based on ATR multiples and room before the next swing/EMA/VWAP level
+   - If NO_TRADE:
+     * Active Entry / SL / TP: None
+     * Watch Levels: next upside/downside candle-close triggers (e.g., EMA(9), EMA(21), or recent swing high/low) that would flip the bias, plus the rough ATR-based SL and TP1/TP2 point potential if one of those watch triggers fires.
 3. 2-bullet reason: Price vs EMA(9)/EMA(21)/VWAP, plus RSI(14) and ATR(14) context.
 """
 
