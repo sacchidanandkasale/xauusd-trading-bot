@@ -2,3 +2,4 @@ pandas
 six
 mplfinance
 requests
+google-genai
