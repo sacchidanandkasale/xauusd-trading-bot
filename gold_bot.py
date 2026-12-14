@@ -27,7 +27,7 @@ OANDA_BASE_URL = (
 TELEGRAM_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 
 DYNAMIC_5M_GOLD_PROMPT_TEMPLATE = """Analyze the newly closed 5m Gold (XAU/USD) candle on OANDA right now.
 Use only the provided 5m candle and indicator values: EMA(9), EMA(21), VWAP, RSI(14), and ATR(14).
