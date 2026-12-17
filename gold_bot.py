@@ -1,5 +1,6 @@
 import io
 import os
+import time
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -7,6 +8,7 @@ import mplfinance as mpf
 import pandas as pd
 import requests
 from google import genai
+from google.genai import errors
 
 # Configuration (loaded from GitHub Secrets / Environment)
 INSTRUMENT = "XAU_USD"
@@ -28,6 +30,16 @@ TELEGRAM_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+
+# Primary model first, followed by backups (duplicates removed while preserving order)
+GEMINI_FALLBACK_MODELS = list(
+    dict.fromkeys([
+        GEMINI_MODEL,
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-2.0-flash",
+    ])
+)
 
 DYNAMIC_5M_GOLD_PROMPT_TEMPLATE = """Analyze the newly closed 5m Gold (XAU/USD) candle on OANDA right now.
 Use only the provided 5m candle and indicator values: EMA(9), EMA(21), VWAP, RSI(14), and ATR(14).
@@ -214,16 +226,45 @@ def build_snapshot(df: pd.DataFrame, quotes: dict[str, float] | None) -> dict:
 
 
 def evaluate_signal_with_gemini(prompt: str) -> str:
-    """Calls Gemini to evaluate BUY / SELL / NO_TRADE and dynamic point potential."""
+    """Calls Gemini with automatic fallback across models if one is unavailable or overloaded."""
     if not GEMINI_API_KEY:
         return "Signal: NO_TRADE (GEMINI_API_KEY not configured)"
 
     client = genai.Client(api_key=GEMINI_API_KEY)
-    response = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=prompt,
+    last_error = None
+
+    for model_name in GEMINI_FALLBACK_MODELS:
+        for attempt in range(2):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                )
+                print(f"Signal evaluated using model: {model_name}")
+                return (response.text or "").strip()
+            except errors.ServerError as exc:
+                # 503 UNAVAILABLE / 500 internal errors -> quick retry, then fallback
+                last_error = exc
+                print(
+                    f"[{model_name}] ServerError (attempt {attempt + 1}/2): {exc}"
+                )
+                if attempt == 0:
+                    time.sleep(2)
+            except errors.ClientError as exc:
+                # 404 (model missing/unavailable) or 429 (rate limit) -> skip to next model immediately
+                last_error = exc
+                if getattr(exc, "code", None) in (404, 429):
+                    print(
+                        f"[{model_name}] Unavailable or rate-limited ({exc.code}). Switching model..."
+                    )
+                    break
+                raise  # Re-raise real config errors like 400 / 401
+
+    print(f"All Gemini fallback models failed. Last error: {last_error}")
+    return (
+        "Signal: NO_TRADE\n"
+        f"Note: All Gemini models were temporarily unavailable ({last_error})."
     )
-    return (response.text or "").strip()
 
 
 def generate_5m_chart(df: pd.DataFrame, last_n: int = 60) -> io.BytesIO:
