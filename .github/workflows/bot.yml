@@ -1,9 +1,9 @@
 name: XAUUSD 5m Analysis Bot
 
 on:
-  schedule:
+  #schedule:
     # Runs every 5 minutes (note: GitHub cron queues can delay runs by a few minutes)
-    - cron: "*/5 * * * *"
+  #  - cron: "*/5 * * * *"
   workflow_dispatch: # Allows manual one-click testing from the Actions tab
 
 permissions:
